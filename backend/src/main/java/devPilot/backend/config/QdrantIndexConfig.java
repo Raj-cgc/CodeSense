@@ -1,5 +1,16 @@
 package devPilot.backend.config;
 
+import java.io.EOFException;
+import java.net.SocketException;
+import java.nio.channels.ClosedChannelException;
+import java.time.Duration;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.qdrant.client.QdrantClient;
 import io.qdrant.client.QdrantGrpcClient;
 import io.qdrant.client.grpc.Collections.PayloadSchemaType;
@@ -11,10 +22,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 
 /**
- * Creates required Qdrant payload indexes on startup.
- * Qdrant requires a keyword index on "repoId" before it can be used in filter
- * delete operations. Without the index, gRPC returns:
- * INVALID_ARGUMENT: Index required but not found for "repoId".
+ * Configures a resilient Qdrant gRPC client (idle-timeout + keepalive for cloud TLS proxies)
+ * and ensures required Qdrant payload indexes exist on startup.
  */
 @Configuration
 @Slf4j
@@ -23,19 +32,47 @@ public class QdrantIndexConfig {
     @Value("${spring.ai.vectorstore.qdrant.collection-name:codesense-code}")
     private String collectionName;
 
-    @Bean
+    @Bean(destroyMethod = "close")
     @Primary
     public QdrantClient qdrantClient(
             @Value("${spring.ai.vectorstore.qdrant.host:localhost}") String host,
             @Value("${spring.ai.vectorstore.qdrant.port:6334}") int port,
             @Value("${spring.ai.vectorstore.qdrant.api-key:}") String apiKey,
-            @Value("${spring.ai.vectorstore.qdrant.use-tls:true}") boolean useTls) {
-        
+            @Value("${spring.ai.vectorstore.qdrant.use-tls:true}") boolean useTls,
+            @Value("${spring.ai.vectorstore.qdrant.check-compatibility:false}") boolean checkCompatibility) {
+
         String cleanHost = sanitizeHost(host);
-        var grpcBuilder = QdrantGrpcClient.newBuilder(cleanHost, port, useTls);
+        ManagedChannelBuilder<?> channelBuilder = ManagedChannelBuilder.forAddress(cleanHost, port);
+        if (useTls) {
+            channelBuilder.useTransportSecurity();
+        } else {
+            channelBuilder.usePlaintext();
+        }
+
+        String clientVersion = QdrantGrpcClient.class.getPackage().getImplementationVersion();
+        String userAgent = "java-client/" + (clientVersion != null ? clientVersion : "1.17.0")
+                + " java/" + System.getProperty("java.version");
+
+        // Close idle TLS connections after 20s so long Gemini rate-limit sleeps don't leave
+        // half-open sockets that Qdrant Cloud's proxy resets with ECONNRESET (-104).
+        ManagedChannel channel = channelBuilder
+                .userAgent(userAgent)
+                .idleTimeout(20, TimeUnit.SECONDS)
+                .keepAliveTime(25, TimeUnit.SECONDS)
+                .keepAliveTimeout(10, TimeUnit.SECONDS)
+                .keepAliveWithoutCalls(false)
+                .maxInboundMessageSize(32 * 1024 * 1024)
+                .enableRetry()
+                .maxRetryAttempts(4)
+                .build();
+
+        QdrantGrpcClient.Builder grpcBuilder = QdrantGrpcClient.newBuilder(channel, true, checkCompatibility)
+                .withTimeout(Duration.ofSeconds(60));
         if (apiKey != null && !apiKey.isBlank() && !"your_qdrant_api_key".equals(apiKey)) {
             grpcBuilder.withApiKey(apiKey);
         }
+
+        log.info("Configured QdrantClient for {}:{} (tls={}, collection={})", cleanHost, port, useTls, collectionName);
         return new QdrantClient(grpcBuilder.build());
     }
 
@@ -60,26 +97,66 @@ public class QdrantIndexConfig {
 
     @Bean
     public ApplicationRunner createQdrantIndexes(QdrantClient qdrantClient) {
-        return args -> {
-            try {
-                qdrantClient.createPayloadIndexAsync(
-                        collectionName,
-                        "repoId",
-                        PayloadSchemaType.Keyword,
-                        null,
-                        null,
-                        null,
-                        null
-                ).get();
-                log.info("Qdrant: ensured keyword index on 'repoId' in collection '{}'", collectionName);
-            } catch (Exception e) {
-                String msg = e.getMessage() != null ? e.getMessage() : "";
-                if (msg.contains("already exists") || msg.contains("ALREADY_EXISTS")) {
-                    log.info("Qdrant: 'repoId' index already exists in collection '{}'", collectionName);
-                } else {
-                    log.warn("Qdrant: could not create 'repoId' index in '{}': {}", collectionName, msg);
+        return args -> ensureRepoIdIndex(qdrantClient);
+    }
+
+    public void ensureRepoIdIndex(QdrantClient qdrantClient) {
+        try {
+            qdrantClient.createPayloadIndexAsync(
+                    collectionName,
+                    "repoId",
+                    PayloadSchemaType.Keyword,
+                    null,
+                    null,
+                    null,
+                    null
+            ).get();
+            log.info("Qdrant: ensured keyword index on 'repoId' in collection '{}'", collectionName);
+        } catch (Exception e) {
+            String msg = e.getMessage() != null ? e.getMessage() : "";
+            if (msg.contains("already exists") || msg.contains("ALREADY_EXISTS")) {
+                log.info("Qdrant: 'repoId' index already exists in collection '{}'", collectionName);
+            } else {
+                log.warn("Qdrant: could not create 'repoId' index in '{}': {}", collectionName, msg);
+            }
+        }
+    }
+
+    public static boolean isTransientGrpcError(Throwable ex) {
+        Throwable curr = ex;
+        while (curr != null) {
+            if (curr instanceof StatusRuntimeException sre) {
+                Status.Code code = sre.getStatus().getCode();
+                if (code == Status.Code.UNAVAILABLE
+                        || code == Status.Code.DEADLINE_EXCEEDED
+                        || code == Status.Code.RESOURCE_EXHAUSTED
+                        || code == Status.Code.ABORTED
+                        || code == Status.Code.INTERNAL
+                        || code == Status.Code.UNKNOWN) {
+                    return true;
                 }
             }
-        };
+            if (curr instanceof SocketException
+                    || curr instanceof EOFException
+                    || curr instanceof ClosedChannelException) {
+                return true;
+            }
+            String msg = curr.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("unavailable")
+                        || lower.contains("connection reset")
+                        || lower.contains("broken pipe")
+                        || lower.contains("io exception")
+                        || lower.contains("deadline_exceeded")
+                        || lower.contains("timed out")
+                        || lower.contains("channel closed")
+                        || lower.contains("goaway")) {
+                    return true;
+                }
+            }
+            curr = curr.getCause();
+        }
+        return false;
     }
 }

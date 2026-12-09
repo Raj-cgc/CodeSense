@@ -5,19 +5,20 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
-import org.springframework.stereotype.Service;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Async;
+import org.springframework.stereotype.Service;
 
+import devPilot.backend.config.QdrantIndexConfig;
 import devPilot.backend.entity.IndexStatus;
 import devPilot.backend.entity.Repository;
-import devPilot.backend.exceptions.BadRequestException;
 import devPilot.backend.exceptions.NotFoundException;
 import devPilot.backend.repository.RepositoryRepository;
 import devPilot.backend.services.UserService;
@@ -32,7 +33,8 @@ import lombok.extern.slf4j.Slf4j;
 @RequiredArgsConstructor
 @Slf4j
 public class IndexingService {
-    private static final int VECTOR_BATCH_SIZE = 32;
+    private static final int VECTOR_BATCH_SIZE = 20;
+    private static final int MAX_VECTOR_RETRIES = 5;
     private static final int PROGRESS_EVERY_N_FILES = 5;
 
     private final RepositoryRepository repositoryRepository;
@@ -42,6 +44,8 @@ public class IndexingService {
     private final CodeChunker codeChunker;
     private final GitHubRateLimiter rateLimiter;
     private final VectorStore vectorStore;
+
+    private final ConcurrentHashMap<UUID, UUID> activeJobs = new ConcurrentHashMap<>();
 
     @Value("${app.indexing.max-file-bytes:102400}")
     private long maxFileBytes;
@@ -65,6 +69,8 @@ public class IndexingService {
         Repository repo = repositoryRepository.findByIdAndUserId(repoId, userId)
                 .orElseThrow(() -> new NotFoundException("Repository not found"));
 
+        activeJobs.put(repoId, UUID.randomUUID());
+
         repo.setIndexStatus(IndexStatus.INDEXING);
         repo.setFilesProcessed(0);
         repo.setFilesTotal(0);
@@ -78,6 +84,8 @@ public class IndexingService {
         Repository repo = repositoryRepository.findByIdAndUserId(repoId, userId)
                 .orElseThrow(() -> new NotFoundException("Repository not found"));
 
+        activeJobs.remove(repoId);
+
         repo.setIndexStatus(IndexStatus.FAILED);
         repo.setErrorMessage("Indexing cancelled by user");
         repo.setUpdatedAt(Instant.now());
@@ -85,21 +93,28 @@ public class IndexingService {
     }
 
     @Async("indexingExecutor")
-     public void indexAsync(UUID repoId, UUID userId) {
+    public void indexAsync(UUID repoId, UUID userId) {
+        UUID jobId = activeJobs.computeIfAbsent(repoId, ignored -> UUID.randomUUID());
         try {
-            doIndex(repoId, userId);
+            doIndex(repoId, userId, jobId);
+        } catch (IndexingCancelledException ex) {
+            log.info("Indexing job {} stopped for repo {} (cancelled or superseded)", jobId, repoId);
         } catch (Exception ex) {
             log.error("Indexing failed for repo {}", repoId, ex);
-            markFailed(repoId, ex.getMessage());
+            if (isJobActive(repoId, jobId)) {
+                markFailed(repoId, formatErrorMessage(ex));
+            }
+        } finally {
+            activeJobs.remove(repoId, jobId);
         }
     }
 
-
-      private void doIndex(UUID repoId, UUID userId) {
+    private void doIndex(UUID repoId, UUID userId, UUID jobId) {
         Repository repo = repositoryRepository.findById(repoId)
                 .orElseThrow(() -> new NotFoundException("Repository not found"));
         String token = userService.decryptAccessToken(userService.requiredById(userId));
 
+        ensureJobActive(repoId, jobId);
         deleteExistingVectors(repoId.toString());
 
         Map<String, Object> tree = gitHubApiClient.getRepoTree(
@@ -111,51 +126,160 @@ public class IndexingService {
         List<Document> batch = new ArrayList<>();
         int processed = 0;
         int totalChunks = 0;
-        int consecutiveFailures = 0;
+        int consecutiveFileErrors = 0;
 
         for (String path : filePaths) {
+            ensureJobActive(repoId, jobId);
             try {
                 String content = gitHubApiClient.getFileContent(
                         token, repo.getOwner(), repo.getName(), path);
                 List<Document> chunks = codeChunker.chunkFile(repoId.toString(), path, content);
-                batch.addAll(chunks);
-                totalChunks += chunks.size();
-                if (batch.size() >= VECTOR_BATCH_SIZE) {
-                    vectorStore.add(batch);
-                    batch.clear();
-                    try {
-                        Thread.sleep(200);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                    }
+                if (!chunks.isEmpty()) {
+                    batch.addAll(chunks);
                 }
-                consecutiveFailures = 0;
+                consecutiveFileErrors = 0;
             } catch (Exception ex) {
                 log.warn("Skipping file {} in {}: {}", path, repo.getFullName(), ex.getMessage());
-                batch.clear();
-                consecutiveFailures++;
-                if (consecutiveFailures >= 10 && totalChunks == 0) {
-                    throw new RuntimeException("Indexing aborted: failed to process embeddings for files. Last error: " + ex.getMessage(), ex);
+                consecutiveFileErrors++;
+                if (consecutiveFileErrors >= 15 && totalChunks == 0 && batch.isEmpty()) {
+                    throw new RuntimeException(
+                            "Indexing aborted: failed to fetch repository files. Last error: " + ex.getMessage(), ex);
                 }
+            }
+
+            if (batch.size() >= VECTOR_BATCH_SIZE) {
+                totalChunks += flushBatchWithRetry(batch, repoId, jobId);
+                batch.clear();
+                sleepQuietly(300L);
             }
 
             processed++;
             if (processed % PROGRESS_EVERY_N_FILES == 0 || processed == filePaths.size()) {
+                ensureJobActive(repoId, jobId);
                 updateProgress(repoId, filePaths.size(), processed, totalChunks, IndexStatus.INDEXING, null);
             }
             rateLimiter.pause();
         }
 
         if (!batch.isEmpty()) {
-            vectorStore.add(batch);
+            ensureJobActive(repoId, jobId);
+            totalChunks += flushBatchWithRetry(batch, repoId, jobId);
             batch.clear();
         }
 
+        ensureJobActive(repoId, jobId);
         markReady(repoId, filePaths.size(), processed, totalChunks, repo.getFullName());
     }
 
+    private int flushBatchWithRetry(List<Document> docs, UUID repoId, UUID jobId) {
+        int flushed = 0;
+        for (int i = 0; i < docs.size(); i += VECTOR_BATCH_SIZE) {
+            ensureJobActive(repoId, jobId);
+            int end = Math.min(i + VECTOR_BATCH_SIZE, docs.size());
+            List<Document> subBatch = new ArrayList<>(docs.subList(i, end));
+            addSubBatchWithRetry(subBatch, repoId, jobId);
+            flushed += subBatch.size();
+        }
+        return flushed;
+    }
 
-       @SuppressWarnings("unchecked")
+    private void addSubBatchWithRetry(List<Document> subBatch, UUID repoId, UUID jobId) {
+        RuntimeException lastError = null;
+        for (int attempt = 1; attempt <= MAX_VECTOR_RETRIES; attempt++) {
+            ensureJobActive(repoId, jobId);
+            try {
+                vectorStore.add(subBatch);
+                return;
+            } catch (RuntimeException ex) {
+                lastError = ex;
+                boolean retryable = QdrantIndexConfig.isTransientGrpcError(ex);
+                if (!retryable || attempt == MAX_VECTOR_RETRIES) {
+                    break;
+                }
+                long backoffMs = Math.min(1500L * (1L << (attempt - 1)), 20_000L);
+                log.warn("Qdrant upsert failed for repo {} (batch size {}, attempt {}/{}): {}. Retrying in {} ms...",
+                        repoId, subBatch.size(), attempt, MAX_VECTOR_RETRIES, rootCauseMessage(ex), backoffMs);
+                sleepQuietly(backoffMs);
+            }
+        }
+
+        // If a batch of > 1 still hit a transient gRPC/payload error, split in half and retry each half.
+        if (lastError != null && QdrantIndexConfig.isTransientGrpcError(lastError) && subBatch.size() > 1) {
+            int mid = subBatch.size() / 2;
+            log.warn("Splitting failed batch of {} into {} and {} for repo {}",
+                    subBatch.size(), mid, subBatch.size() - mid, repoId);
+            addSubBatchWithRetry(new ArrayList<>(subBatch.subList(0, mid)), repoId, jobId);
+            addSubBatchWithRetry(new ArrayList<>(subBatch.subList(mid, subBatch.size())), repoId, jobId);
+            return;
+        }
+
+        throw lastError != null ? lastError
+                : new RuntimeException("Failed to upsert vector batch for repo " + repoId);
+    }
+
+    private void deleteExistingVectors(String repoId) {
+        var filter = new FilterExpressionBuilder().eq(RagSettings.METADATA_REPO_ID, repoId).build();
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                vectorStore.delete(filter);
+                return;
+            } catch (Exception ex) {
+                if (attempt < 3 && QdrantIndexConfig.isTransientGrpcError(ex)) {
+                    log.warn("Transient error deleting existing vectors for repo {} (attempt {}/3): {}",
+                            repoId, attempt, rootCauseMessage(ex));
+                    sleepQuietly(1000L * attempt);
+                } else {
+                    log.warn("Could not delete existing vectors for repo {}: {}", repoId, rootCauseMessage(ex));
+                    return;
+                }
+            }
+        }
+    }
+
+    private static String rootCauseMessage(Throwable ex) {
+        Throwable curr = ex;
+        Throwable lastNonNull = ex;
+        while (curr != null) {
+            if (curr.getMessage() != null && !curr.getMessage().isBlank()) {
+                lastNonNull = curr;
+            }
+            curr = curr.getCause();
+        }
+        return lastNonNull.getClass().getSimpleName() + ": " + lastNonNull.getMessage();
+    }
+
+    private static String formatErrorMessage(Throwable ex) {
+        String msg = ex.getMessage();
+        Throwable root = ex;
+        while (root.getCause() != null) {
+            root = root.getCause();
+        }
+        if (root != ex && root.getMessage() != null && (msg == null || !msg.contains(root.getMessage()))) {
+            msg = (msg != null ? msg + " — " : "") + root.getMessage();
+        }
+        return msg != null ? msg : ex.getClass().getSimpleName();
+    }
+
+    private boolean isJobActive(UUID repoId, UUID jobId) {
+        return jobId.equals(activeJobs.get(repoId));
+    }
+
+    private void ensureJobActive(UUID repoId, UUID jobId) {
+        if (!isJobActive(repoId, jobId)) {
+            throw new IndexingCancelledException();
+        }
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IndexingCancelledException();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
     private List<String> listIndexableFiles(Map<String, Object> tree) {
         if (tree == null || tree.get("tree") == null) {
             return List.of();
@@ -173,16 +297,7 @@ public class IndexingService {
                 .toList();
     }
 
-     private void deleteExistingVectors(String repoId) {
-        try {
-            var filter = new FilterExpressionBuilder().eq(RagSettings.METADATA_REPO_ID, repoId).build();
-            vectorStore.delete(filter);
-        } catch (Exception ex) {
-            log.warn("Could not delete existing vectors for repo {}: {}", repoId, ex.getMessage());
-        }
-    };
-
-      @Transactional
+    @Transactional
     protected void updateProgress(
             UUID repoId,
             int total,
@@ -201,7 +316,7 @@ public class IndexingService {
         });
     }
 
-      @Transactional
+    @Transactional
     protected void markReady(UUID repoId, int totalFiles, int processedFiles, int totalChunks, String fullName) {
         repositoryRepository.findById(repoId).ifPresent(repo -> {
             repo.setIndexStatus(IndexStatus.READY);
@@ -216,7 +331,7 @@ public class IndexingService {
         log.info("Indexed {} files ({} chunks) for {}", processedFiles, totalChunks, fullName);
     }
 
-     @Transactional
+    @Transactional
     protected void markFailed(UUID repoId, String message) {
         repositoryRepository.findById(repoId).ifPresent(repo -> {
             repo.setIndexStatus(IndexStatus.FAILED);
@@ -228,4 +343,6 @@ public class IndexingService {
         });
     }
 
+    private static final class IndexingCancelledException extends RuntimeException {
+    }
 }

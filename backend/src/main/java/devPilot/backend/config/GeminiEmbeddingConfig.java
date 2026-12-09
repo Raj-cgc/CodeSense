@@ -1,7 +1,9 @@
 package devPilot.backend.config;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -19,6 +21,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
@@ -46,8 +50,9 @@ public class GeminiEmbeddingConfig {
     public static class GeminiEmbeddingModel extends AbstractEmbeddingModel {
 
         private static final int DEFAULT_DIMENSIONS = 3072;
-        private static final int MAX_BATCH_SIZE = 50;
+        private static final int MAX_BATCH_SIZE = 25;
         private static final int MAX_RETRIES = 8;
+        private static final int MAX_CACHE_ENTRIES = 128;
         private static final Pattern RETRY_DELAY_PATTERN = Pattern.compile("retry(?:Delay\"?\\s*:\\s*\"?|\\s+in\\s+)(\\d+(?:\\.\\d+)?)\\s*s", Pattern.CASE_INSENSITIVE);
 
         private static final String BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -56,6 +61,7 @@ public class GeminiEmbeddingConfig {
         private final String model;
         private final Integer outputDimensions;
         private final RestClient restClient;
+        private final Map<String, float[]> recentEmbeddings;
         private volatile int detectedDimensions;
 
         public GeminiEmbeddingModel(String apiKey, String model, Integer outputDimensions) {
@@ -66,7 +72,22 @@ public class GeminiEmbeddingConfig {
             }
             this.model = sanitized;
             this.outputDimensions = (outputDimensions != null && outputDimensions > 0) ? outputDimensions : DEFAULT_DIMENSIONS;
-            this.restClient = RestClient.builder().baseUrl(BASE_URL).build();
+
+            SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+            requestFactory.setConnectTimeout(Duration.ofSeconds(15));
+            requestFactory.setReadTimeout(Duration.ofSeconds(60));
+            this.restClient = RestClient.builder()
+                    .baseUrl(BASE_URL)
+                    .requestFactory(requestFactory)
+                    .build();
+
+            this.recentEmbeddings = Collections.synchronizedMap(
+                    new LinkedHashMap<>(MAX_CACHE_ENTRIES, 0.75f, true) {
+                        @Override
+                        protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) {
+                            return size() > MAX_CACHE_ENTRIES;
+                        }
+                    });
             this.detectedDimensions = this.outputDimensions;
         }
 
@@ -91,26 +112,48 @@ public class GeminiEmbeddingConfig {
                 return Collections.emptyList();
             }
 
-            List<float[]> results = new ArrayList<>(texts.size());
-            for (int i = 0; i < texts.size(); i += MAX_BATCH_SIZE) {
-                int toIndex = Math.min(i + MAX_BATCH_SIZE, texts.size());
-                List<String> subList = texts.subList(i, toIndex);
-                results.addAll(fetchBatchEmbeddingsWithRetry(subList));
+            List<float[]> results = new ArrayList<>(Collections.nCopies(texts.size(), null));
+            List<Integer> missingIndices = new ArrayList<>();
+            List<String> missingTexts = new ArrayList<>();
+
+            for (int i = 0; i < texts.size(); i++) {
+                String text = texts.get(i) != null ? texts.get(i) : "";
+                float[] cached = recentEmbeddings.get(text);
+                if (cached != null) {
+                    results.set(i, cached);
+                } else {
+                    missingIndices.add(i);
+                    missingTexts.add(text);
+                }
             }
+
+            for (int i = 0; i < missingTexts.size(); i += MAX_BATCH_SIZE) {
+                int toIndex = Math.min(i + MAX_BATCH_SIZE, missingTexts.size());
+                List<String> subTexts = missingTexts.subList(i, toIndex);
+                List<float[]> fetched = fetchBatchEmbeddingsWithRetry(subTexts);
+                for (int j = 0; j < fetched.size(); j++) {
+                    String originalText = subTexts.get(j);
+                    float[] vector = fetched.get(j);
+                    recentEmbeddings.put(originalText, vector);
+                    results.set(missingIndices.get(i + j), vector);
+                }
+            }
+
             return results;
         }
 
         private List<float[]> fetchBatchEmbeddingsWithRetry(List<String> texts) {
+            Exception lastException = null;
             for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
                 try {
                     return fetchBatchEmbeddings(texts);
                 } catch (Exception ex) {
+                    lastException = ex;
                     boolean isLastAttempt = (attempt == MAX_RETRIES - 1);
-                    long delayMs = calculateRetryDelayMs(attempt, ex);
-
                     if (isRetryable(ex) && !isLastAttempt) {
-                        log.warn("Gemini embedding rate limit hit (429/Resource Exhausted). Waiting {} ms before retry (attempt {}/{})",
-                                delayMs, attempt + 1, MAX_RETRIES);
+                        long delayMs = calculateRetryDelayMs(attempt, ex);
+                        log.warn("Gemini embedding rate limit/transient error ({}). Waiting {} ms before retry (attempt {}/{})",
+                                ex.getMessage(), delayMs, attempt + 1, MAX_RETRIES);
                         try {
                             Thread.sleep(delayMs);
                         } catch (InterruptedException ie) {
@@ -118,19 +161,24 @@ public class GeminiEmbeddingConfig {
                             throw new RuntimeException("Embedding retry interrupted", ie);
                         }
                     } else {
-                        log.error("Failed to generate Gemini batch embeddings after attempt {}/{}: {}", attempt + 1, MAX_RETRIES, ex.getMessage());
-                        if (!isLastAttempt && isRetryable(ex)) {
-                            try {
-                                return fetchSingleEmbeddingsFallback(texts);
-                            } catch (Exception fallbackEx) {
-                                log.warn("Fallback to single embeddings also failed: {}", fallbackEx.getMessage());
-                            }
-                        }
-                        throw new RuntimeException("Failed to generate embeddings from Gemini API: " + ex.getMessage(), ex);
+                        log.error("Failed to generate Gemini batch embeddings on attempt {}/{}: {}",
+                                attempt + 1, MAX_RETRIES, ex.getMessage());
+                        break;
                     }
                 }
             }
-            throw new RuntimeException("Failed to generate embeddings from Gemini API after retries");
+
+            if (texts.size() > 1) {
+                try {
+                    log.info("Falling back to single-item Gemini embeddings for batch of {}", texts.size());
+                    return fetchSingleEmbeddingsFallback(texts);
+                } catch (Exception fallbackEx) {
+                    log.warn("Fallback to single embeddings also failed: {}", fallbackEx.getMessage());
+                }
+            }
+
+            throw new RuntimeException("Failed to generate embeddings from Gemini API: "
+                    + (lastException != null ? lastException.getMessage() : "unknown error"), lastException);
         }
 
         @SuppressWarnings("unchecked")
@@ -255,14 +303,24 @@ public class GeminiEmbeddingConfig {
         }
 
         private boolean isRetryable(Exception ex) {
+            if (ex instanceof RestClientResponseException rce) {
+                int code = rce.getStatusCode().value();
+                return code == 429 || rce.getStatusCode().is5xxServerError();
+            }
+            if (ex instanceof ResourceAccessException) {
+                return true;
+            }
             String msg = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
             return msg.contains("429") ||
                    msg.contains("too many requests") ||
                    msg.contains("resource_exhausted") ||
                    msg.contains("quota exceeded") ||
-                   msg.contains("503") ||
                    msg.contains("500") ||
-                   ex instanceof RestClientResponseException;
+                   msg.contains("502") ||
+                   msg.contains("503") ||
+                   msg.contains("504") ||
+                   msg.contains("connection reset") ||
+                   msg.contains("timed out");
         }
 
         private long calculateRetryDelayMs(int attempt, Exception ex) {
