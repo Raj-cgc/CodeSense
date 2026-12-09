@@ -39,7 +39,14 @@ public class ChatStreamHandler {
     private static final Pattern RETRY_DELAY_PATTERN = Pattern.compile(
             "retry(?:Delay\"?\\s*:\\s*\"?|\\s+in\\s+)(\\d+(?:\\.\\d+)?)\\s*s",
             Pattern.CASE_INSENSITIVE);
-    private static final List<String> FALLBACK_MODELS = List.of("gemini-2.5-flash-lite", "gemini-2.0-flash");
+    private static final List<String> FALLBACK_MODELS = List.of(
+            "gemini-3.6-flash",
+            "gemini-flash-latest",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+            "gemini-3.5-flash",
+            "gemini-3.7-flash",
+            "gemini-3.8-flash");
 
     private final ChatModel chatModel;
     private final ChatMessageRepository chatMessageRepository;
@@ -47,7 +54,7 @@ public class ChatStreamHandler {
     private final CodeContextRetriever codeContextRetriever;
     private final ChatPromptBuilder chatPromptBuilder;
 
-    @Value("${spring.ai.google.genai.chat.options.model:gemini-2.5-flash}")
+    @Value("${spring.ai.google.genai.chat.options.model:gemini-3.6-flash}")
     private String primaryModel;
 
     @Value("${spring.ai.google.genai.chat.options.temperature:0.2}")
@@ -143,22 +150,24 @@ public class ChatStreamHandler {
             String userPrompt) {
 
         List<String> candidates = buildModelCandidates();
+        List<String> retryableCandidates = new ArrayList<>();
         Exception lastError = null;
+        Exception rateLimitError = null;
 
-        // Pass 1: try primary model then fallback models immediately (each model has its own quota bucket).
+        // Pass 1: try primary model then fallback models (each model has its own quota bucket).
         for (String model : candidates) {
             if (finished.get()) {
                 return;
             }
             AttemptResult result = attemptModelStream(emitter, finished, model, systemPrompt, userPrompt);
             if (result.reply() != null && !result.reply().isBlank()) {
+                log.info("Streamed chat reply for session {} using model {}", model, sessionId);
                 completeStream(emitter, finished, sessionId, result.reply(), citations);
                 return;
             }
             if (result.error() != null) {
                 lastError = result.error();
                 if (result.emittedAnyToken()) {
-                    // Partial response already streamed; save what we have if non-empty, else report error.
                     log.warn("Chat stream interrupted mid-response on model {}: {}", model, result.error().getMessage());
                     sendErrorAndComplete(emitter, finished, toFriendlyErrorMessage(result.error()));
                     return;
@@ -167,22 +176,31 @@ public class ChatStreamHandler {
                     sendErrorAndComplete(emitter, finished, toFriendlyErrorMessage(result.error()));
                     return;
                 }
-                log.warn("Gemini chat model '{}' failed before streaming tokens ({}). Trying next fallback/retry...",
+                if (!isModelNotFoundError(result.error())) {
+                    retryableCandidates.add(model);
+                }
+                if (isRateLimitError(result.error()) && rateLimitError == null) {
+                    rateLimitError = result.error();
+                }
+                log.warn("Gemini chat model '{}' failed before streaming tokens ({}). Trying next fallback...",
                         model, summarizeError(result.error()));
             }
         }
 
-        // Pass 2: if all candidates hit rate limits, wait briefly and retry primary + lite once.
-        if (lastError != null && isRateLimitError(lastError) && !finished.get()) {
-            long waitMs = extractRetryDelayMs(lastError);
-            log.warn("All Gemini chat models hit rate limit. Waiting {} ms before final retry...", waitMs);
+        // Pass 2: if any live model hit rate limits or transient 503, wait briefly and retry only existing models.
+        Exception retryCause = rateLimitError != null ? rateLimitError : lastError;
+        if (!retryableCandidates.isEmpty() && retryCause != null && isRetryableOrFallbackError(retryCause) && !finished.get()) {
+            long waitMs = isRateLimitError(retryCause) ? extractRetryDelayMs(retryCause) : 5_000L;
+            log.warn("Gemini chat models hit transient/rate-limit error. Waiting {} ms before retrying {}...",
+                    waitMs, retryableCandidates);
             if (sleepWithKeepAlive(emitter, finished, waitMs)) {
-                for (String model : candidates) {
+                for (String model : retryableCandidates) {
                     if (finished.get()) {
                         return;
                     }
                     AttemptResult result = attemptModelStream(emitter, finished, model, systemPrompt, userPrompt);
                     if (result.reply() != null && !result.reply().isBlank()) {
+                        log.info("Streamed chat reply on retry for session {} using model {}", model, sessionId);
                         completeStream(emitter, finished, sessionId, result.reply(), citations);
                         return;
                     }
@@ -197,8 +215,8 @@ public class ChatStreamHandler {
             }
         }
 
-        log.error("All Gemini chat attempts failed for session {}", sessionId, lastError);
-        sendErrorAndComplete(emitter, finished, toFriendlyErrorMessage(lastError));
+        log.error("All Gemini chat attempts failed for session {}", sessionId, rateLimitError != null ? rateLimitError : lastError);
+        sendErrorAndComplete(emitter, finished, toFriendlyErrorMessage(rateLimitError != null ? rateLimitError : lastError));
     }
 
     private AttemptResult attemptModelStream(
@@ -259,7 +277,7 @@ public class ChatStreamHandler {
         if (primaryModel != null && !primaryModel.isBlank()) {
             models.add(primaryModel.trim());
         } else {
-            models.add("gemini-2.5-flash");
+            models.add("gemini-3.6-flash");
         }
         models.addAll(FALLBACK_MODELS);
         return new ArrayList<>(models);
@@ -345,7 +363,7 @@ public class ChatStreamHandler {
     }
 
     private static boolean isRetryableOrFallbackError(Throwable ex) {
-        if (isRateLimitError(ex)) {
+        if (isRateLimitError(ex) || isModelNotFoundError(ex)) {
             return true;
         }
         String msg = fullMessage(ex).toLowerCase(Locale.ROOT);
@@ -353,12 +371,17 @@ public class ChatStreamHandler {
                 || msg.contains("502")
                 || msg.contains("503")
                 || msg.contains("504")
-                || msg.contains("404")
-                || msg.contains("not_found")
-                || msg.contains("not found")
                 || msg.contains("unavailable")
                 || msg.contains("timed out")
                 || msg.contains("connection reset");
+    }
+
+    private static boolean isModelNotFoundError(Throwable ex) {
+        String msg = fullMessage(ex).toLowerCase(Locale.ROOT);
+        return msg.contains("404")
+                || msg.contains("not_found")
+                || msg.contains("not found")
+                || msg.contains("no longer available");
     }
 
     private static boolean isRateLimitError(Throwable ex) {
