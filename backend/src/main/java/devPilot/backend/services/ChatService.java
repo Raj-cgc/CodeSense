@@ -19,18 +19,15 @@ import devPilot.backend.exceptions.BadRequestException;
 import devPilot.backend.exceptions.NotFoundException;
 import devPilot.backend.repository.ChatMessageRepository;
 import devPilot.backend.repository.ChatSessionRepository;
-import devPilot.backend.services.ai.ChatPromptBuilder;
 import devPilot.backend.services.ai.ChatStreamHandler;
 import devPilot.backend.services.ai.CitationMapper;
-import devPilot.backend.services.ai.CodeContextRetriever;
 import lombok.RequiredArgsConstructor;
 
 /**
  * Chat sessions and the RAG chat pipeline entry point.
  *
- * <p>{@link #streamReply} orchestrates the full flow:
- * validate → save user message → retrieve code context → build prompts → stream AI reply.
- * Each step is implemented in a dedicated class under {@code service.ai}.
+ * <p>{@link #streamReply} validates the session and delegates retrieval + generation
+ * asynchronously to {@link ChatStreamHandler} over SSE.
  */
 @Service
 @RequiredArgsConstructor
@@ -39,8 +36,6 @@ public class ChatService {
     private final ChatSessionRepository chatSessionRepository;
     private final ChatMessageRepository chatMessageRepository;
     private final RepoService repoService;
-    private final CodeContextRetriever codeContextRetriever;
-    private final ChatPromptBuilder chatPromptBuilder;
     private final ChatStreamHandler chatStreamHandler;
     private final CitationMapper citationMapper;
 
@@ -110,20 +105,13 @@ public class ChatService {
                 .content(userContent)
                 .build());
 
-        // 3. RAG retrieval — find code chunks similar to the question
-        var retrievedContext = codeContextRetriever.retrieve(repo.getId(), userContent);
-
-        // 4. Build LLM prompts from retrieved context + question
-        String systemPrompt = chatPromptBuilder.systemPrompt(repo.getFullName());
-        String userPrompt = chatPromptBuilder.userPrompt(retrievedContext.contextText(), userContent);
-
-        // 5. Stream OpenAI response to the client (SSE)
-        return chatStreamHandler.stream(
+        // 3. Retrieve RAG context and stream Gemini response asynchronously over SSE
+        return chatStreamHandler.streamReply(
                 session.getId(),
+                repo.getId(),
+                repo.getFullName(),
                 toMessageResponse(userMessage),
-                retrievedContext.citations(),
-                systemPrompt,
-                userPrompt);
+                userContent);
     }
 
     private ChatSessionResponse toSessionResponse(ChatSession session) {

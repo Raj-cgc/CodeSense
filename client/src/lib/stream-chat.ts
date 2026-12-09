@@ -43,23 +43,27 @@ export async function streamChatMessage(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let receivedAssistantOrDone = false;
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split("\n\n");
+    const parts = buffer.split(/\r?\n\r?\n/);
     buffer = parts.pop() ?? "";
 
     for (const part of parts) {
       if (!part.trim()) continue;
 
-      const lines = part.split("\n");
+      const lines = part.split(/\r?\n/);
       let event = "message";
       const dataLines: string[] = [];
 
       for (const line of lines) {
+        if (line.startsWith(":")) {
+          continue;
+        }
         if (line.startsWith("event:")) {
           event = line.slice(6).trim();
         } else if (line.startsWith("data:")) {
@@ -69,6 +73,21 @@ export async function streamChatMessage(
 
       const data = dataLines.join("\n");
       if (!data) continue;
+
+      if (event === "error") {
+        let errorMessage = data;
+        try {
+          const parsed = JSON.parse(data) as { message?: string };
+          if (parsed.message) {
+            errorMessage = parsed.message;
+          }
+        } catch {
+          // use raw string
+        }
+        const err = new Error(errorMessage || "Failed to generate response");
+        handlers.onError?.(err);
+        throw err;
+      }
 
       try {
         if (event === "token") {
@@ -84,8 +103,10 @@ export async function streamChatMessage(
         } else if (event === "user_message") {
           handlers.onUserMessage?.(JSON.parse(data) as ChatMessage);
         } else if (event === "assistant_message") {
+          receivedAssistantOrDone = true;
           handlers.onAssistantMessage?.(JSON.parse(data) as ChatMessage);
         } else if (event === "done") {
+          receivedAssistantOrDone = true;
           handlers.onDone?.();
         }
       } catch (err) {
@@ -95,6 +116,12 @@ export async function streamChatMessage(
         );
       }
     }
+  }
+
+  if (!receivedAssistantOrDone) {
+    const err = new Error("Response stream ended before completion. Please try again.");
+    handlers.onError?.(err);
+    throw err;
   }
 
   handlers.onDone?.();

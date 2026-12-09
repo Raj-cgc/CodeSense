@@ -2,6 +2,7 @@ package devPilot.backend.exceptions;
 import java.time.Instant;
 import java.util.Map;
 
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -38,7 +39,10 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(Exception.class)
-    ResponseEntity<Map<String, Object>> handleGeneric(Exception ex) {
+    ResponseEntity<Map<String, Object>> handleGeneric(Exception ex, HttpServletResponse response) {
+        if (response.isCommitted()) {
+            return null;
+        }
         return error(HttpStatus.INTERNAL_SERVER_ERROR, ex.getMessage() != null ? ex.getMessage() : "Unexpected error");
     }
 

@@ -43,12 +43,19 @@ public class CodeContextRetriever {
                 .distinct()
                 .toList();
 
-        var contextText = documents.stream()
-                .map(doc -> {
-                    String path = String.valueOf(doc.getMetadata().getOrDefault("filePath", "file"));
-                    return "--- File: " + path + " ---\n" + doc.getText();
-                })
-                .collect(Collectors.joining("\n\n"));
+        StringBuilder contextBuilder = new StringBuilder();
+        for (Document doc : documents) {
+            String path = String.valueOf(doc.getMetadata().getOrDefault("filePath", "file"));
+            String block = "--- File: " + path + " ---\n" + doc.getText();
+            if (contextBuilder.length() > 0 && contextBuilder.length() + block.length() + 2 > RagSettings.MAX_CONTEXT_CHARS) {
+                break;
+            }
+            if (contextBuilder.length() > 0) {
+                contextBuilder.append("\n\n");
+            }
+            contextBuilder.append(block);
+        }
+        String contextText = contextBuilder.toString();
 
         if (contextText.isBlank()) {
             contextText = NO_MATCHES;
