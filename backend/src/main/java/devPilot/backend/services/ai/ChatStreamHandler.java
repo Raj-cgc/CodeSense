@@ -210,16 +210,15 @@ public class ChatStreamHandler {
 
         StringBuilder fullReply = new StringBuilder();
         AtomicBoolean emittedAnyToken = new AtomicBoolean(false);
-        GoogleGenAiChatOptions options = GoogleGenAiChatOptions.builder()
+        GoogleGenAiChatOptions.Builder optionsBuilder = GoogleGenAiChatOptions.builder()
                 .model(model)
-                .temperature(temperature != null ? temperature : 0.2)
-                .build();
+                .temperature(temperature != null ? temperature : 0.2);
 
         try {
             ChatClient.builder(chatModel)
                     .build()
                     .prompt()
-                    .options(options)
+                    .options(optionsBuilder)
                     .system(systemPrompt)
                     .user(userPrompt)
                     .stream()
@@ -238,7 +237,7 @@ public class ChatStreamHandler {
                 String syncReply = ChatClient.builder(chatModel)
                         .build()
                         .prompt()
-                        .options(options)
+                        .options(optionsBuilder)
                         .system(systemPrompt)
                         .user(userPrompt)
                         .call()
