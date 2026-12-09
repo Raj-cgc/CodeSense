@@ -64,6 +64,7 @@ spring:
             model: ${GEMINI_EMBEDDING_MODEL:gemini-embedding-001}
             dimensions: ${GEMINI_EMBEDDING_DIMENSIONS:3072}
     vectorstore:
+      type: ${VECTORSTORE_TYPE:mysql}
       qdrant:
         host: ${QDRANT_HOST:your_qdrant_host}
         port: ${QDRANT_PORT:6334}
