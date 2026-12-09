@@ -13,7 +13,9 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.qdrant.client.QdrantClient;
 import io.qdrant.client.QdrantGrpcClient;
+import io.qdrant.client.grpc.Collections.Distance;
 import io.qdrant.client.grpc.Collections.PayloadSchemaType;
+import io.qdrant.client.grpc.Collections.VectorParams;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationRunner;
@@ -31,6 +33,9 @@ public class QdrantIndexConfig {
 
     @Value("${spring.ai.vectorstore.qdrant.collection-name:codesense-code}")
     private String collectionName;
+
+    @Value("${spring.ai.google.genai.embedding.text.dimensions:3072}")
+    private int embeddingDimensions;
 
     @Bean(destroyMethod = "close")
     @Primary
@@ -97,7 +102,26 @@ public class QdrantIndexConfig {
 
     @Bean
     public ApplicationRunner createQdrantIndexes(QdrantClient qdrantClient) {
-        return args -> ensureRepoIdIndex(qdrantClient);
+        return args -> {
+            ensureCollectionExists(qdrantClient);
+            ensureRepoIdIndex(qdrantClient);
+        };
+    }
+
+    public void ensureCollectionExists(QdrantClient qdrantClient) {
+        try {
+            boolean exists = Boolean.TRUE.equals(qdrantClient.collectionExistsAsync(collectionName).get());
+            if (!exists) {
+                VectorParams vectorParams = VectorParams.newBuilder()
+                        .setSize(embeddingDimensions)
+                        .setDistance(Distance.Cosine)
+                        .build();
+                qdrantClient.createCollectionAsync(collectionName, vectorParams).get();
+                log.info("Qdrant: created collection '{}' ({} dimensions, Cosine)", collectionName, embeddingDimensions);
+            }
+        } catch (Exception e) {
+            log.warn("Qdrant: could not verify/create collection '{}': {}", collectionName, e.getMessage());
+        }
     }
 
     public void ensureRepoIdIndex(QdrantClient qdrantClient) {
